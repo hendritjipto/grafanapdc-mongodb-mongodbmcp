@@ -1,0 +1,101 @@
+# Grafana Cloud PDC (Private Data Source Connect) Agent + MongoDB
+# See: https://grafana.com/docs/grafana-cloud/connect-externally-hosted/private-data-source-connect/configure-pdc
+#
+# Get your token, hosted-grafana-id, and cluster from:
+# Grafana Cloud → Connections → Private data source connections → Configuration Details
+
+version: '3.8'
+
+services:
+  mongodb:
+    image: mongo:7.0
+    container_name: pdc-mongodb
+    restart: unless-stopped
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: ${MONGO_ROOT_USERNAME:-admin}
+      MONGO_INITDB_ROOT_PASSWORD: ${MONGO_ROOT_PASSWORD:-changeme}
+      MONGO_INITDB_DATABASE: ${MONGO_DATABASE:-grafana_pdc}
+    ports:
+      - "${MONGO_PORT:-27017}:27017"
+    volumes:
+      - mongodb_data:/data/db
+      - mongodb_config:/data/configdb
+    networks:
+      - pdc-network
+    healthcheck:
+      test: echo 'db.runCommand("ping").ok' | mongosh localhost:27017/test --quiet
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 40s
+
+  # Grafana PDC Agent - connects outbound to Grafana Cloud via SSH.
+  # It does NOT listen on a local port; it establishes a tunnel so Grafana Cloud
+  # can reach private data sources (e.g. mongodb) on this network.
+  # Required values: GCLOUD_PDC_SIGNING_TOKEN, GCLOUD_HOSTED_GRAFANA_ID, GCLOUD_PDC_CLUSTER
+  # Get these from: Connections → Private data source connections → Configuration Details
+  grafana-pdc-agent:
+    image: grafana/pdc-agent:latest
+    container_name: grafana-pdc-agent
+    restart: unless-stopped
+    environment:
+      # From Grafana Cloud UI (Configuration Details). Do not commit real values.
+      GCLOUD_PDC_SIGNING_TOKEN: ${GCLOUD_PDC_SIGNING_TOKEN}
+      GCLOUD_HOSTED_GRAFANA_ID: ${GCLOUD_HOSTED_GRAFANA_ID}
+      GCLOUD_PDC_CLUSTER: ${GCLOUD_PDC_CLUSTER}
+    # Official Docker run: docker run --name pdc-agent grafana/pdc-agent:latest
+    #   -token ${GCLOUD_PDC_SIGNING_TOKEN} -cluster ${GCLOUD_PDC_CLUSTER}
+    #   -gcloud-hosted-grafana-id ${GCLOUD_HOSTED_GRAFANA_ID}
+    command:
+      - -token
+      - ${GCLOUD_PDC_SIGNING_TOKEN}
+      - -cluster
+      - ${GCLOUD_PDC_CLUSTER}
+      - -gcloud-hosted-grafana-id
+      - ${GCLOUD_HOSTED_GRAFANA_ID}
+    depends_on:
+      mongodb:
+        condition: service_healthy
+    networks:
+      - pdc-network
+    # Optional: add -ssh-option "PermitRemoteOpen=host:mongodb:27017" to restrict
+    # which hosts the agent can connect to (see Grafana PDC docs).
+
+  # MongoDB MCP Server - Model Context Protocol server for MongoDB.
+  # Set MDB_MCP_CONNECTION_STRING in .env (e.g. mongodb+srv://... for Atlas,
+  # or mongodb://user:pass@mongodb:27017/dbname for local MongoDB).
+  # For external MCP clients: uses HTTP transport on port 3000; connect to http://<host>:3000/mcp
+  # (HTTP is not recommended for production without auth/TLS — see MongoDB MCP docs.)
+  mongodb-mcp-server:
+    image: mongodb/mongodb-mcp-server:latest
+    container_name: mongodb-mcp-server
+    restart: unless-stopped
+    environment:
+      MDB_MCP_CONNECTION_STRING: ${MDB_MCP_CONNECTION_STRING}
+      MDB_MCP_LOGGERS: "stderr"
+      MDB_MCP_LOG_LEVEL: "debug"
+      NODE_DEBUG: "http,net"
+      DEBUG: "*"        
+    command:
+      - --transport
+      - http
+      - --httpHost
+      - "0.0.0.0"
+    ports:
+      - "${MDB_MCP_PORT:-3000}:3000"
+    depends_on:
+      mongodb:
+        condition: service_healthy
+    networks:
+      - pdc-network
+
+networks:
+  pdc-network:
+    driver: bridge
+    name: pdc-network
+
+volumes:
+  mongodb_data:
+    driver: local
+  mongodb_config:
+    driver: local
